@@ -53,13 +53,17 @@ Diagram conventions, shared by every diagram in this README: rounded boxes are
 your application code, rectangles are `loafer-awsx` components, cylinders are SQS
 queues, hexagons are other AWS services, and parallelograms are observability
 backends. Solid arrows are calls made by your code or the library; dashed arrows
-are calls AWS makes on its own.
+are calls AWS makes on its own. The sequence diagram under
+[Scheduled Retry](#scheduled-retry-fifo) uses the same arrow convention.
 
 ### Context Diagram
 
 ```mermaid
 %%{init: {"theme": "neutral"}}%%
 flowchart LR
+    accTitle: loafer-awsx context diagram
+    accDescr: Your application uses loafer-awsx, which consumes SQS queues, publishes to SNS topics, schedules retries in EventBridge Scheduler, and optionally records Prometheus metrics and OpenTelemetry spans.
+
     app([Your application])
     loafer[loafer-awsx]
     sqs[(SQS queues)]
@@ -69,12 +73,12 @@ flowchart LR
     otel[/OpenTelemetry/]
 
     app -->|routes, handlers, publish| loafer
-    loafer -->|poll / delete / change visibility| sqs
+    loafer -->|receive / delete / change visibility| sqs
     loafer -->|publish| sns
-    loafer -->|Scheduled retry: create schedule| ebs
-    ebs -.->|fire: re-publish| sqs
-    loafer -->|metrics| prom
-    loafer -->|spans| otel
+    loafer -->|Scheduled model: create one-time schedule| ebs
+    ebs -.->|at fire time: re-publish| sqs
+    loafer -->|"optional Metrics middleware:<br/>registers collectors, your app exposes them"| prom
+    loafer -->|"optional OTel middleware:<br/>starts spans, your TracerProvider exports them"| otel
 ```
 
 ### Container Diagram
@@ -86,6 +90,9 @@ Publishing runs alongside through the `producer`.
 ```mermaid
 %%{init: {"theme": "neutral"}}%%
 flowchart TB
+    accTitle: loafer-awsx container diagram
+    accDescr: The broker runs one consumer per Visibility-model route; Scheduled-model routes run a consumer built directly with consumer.New. Each consumer works against its SQS queue; Scheduled consumers also create EventBridge schedules and publish exhausted messages to a DLQ. The producer publishes to SNS.
+
     app([Your application])
     broker[Broker]
     producer[Producer]
@@ -100,19 +107,21 @@ flowchart TB
     sqsVis[(SQS queue<br/>standard or FIFO)]
     sqsEntry[(SQS FIFO Entry_Queue)]
     dlq[(SQS DLQ)]
+    dlqVis[(SQS DLQ<br/>redrive target)]
     sns{{SNS topic}}
     ebs{{EventBridge Scheduler}}
 
     app -->|broker.New| broker
-    app -->|consumer.New| routeSched
+    app -->|"consumer.New + WithSchedulerClient"| routeSched
     app -->|producer.New| producer
     broker -->|one consumer per route| routeVis
 
-    consumerVis -->|poll / delete / change visibility| sqsVis
-    consumerSched -->|poll / delete| sqsEntry
+    consumerVis -->|receive / delete / change visibility| sqsVis
+    sqsVis -.->|"redrive policy:<br/>maxReceiveCount reached"| dlqVis
+    consumerSched -->|receive / delete / change visibility| sqsEntry
     consumerSched -->|retry: create one-time schedule| ebs
-    ebs -.->|fire: re-publish with retry_count + 1| sqsEntry
-    consumerSched -->|exhausted: publish| dlq
+    ebs -.->|"at fire time: re-publish<br/>with retry_count = next"| sqsEntry
+    consumerSched -->|exhausted: send message| dlq
 
     producer -->|publish / publish batch| sns
 ```
@@ -386,23 +395,41 @@ nothing is the handler's responsibility.
 ### Architecture
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
-flowchart TB
-    prod([Producer service<br/>e.g. Checkout])
-    sns{{SNS FIFO topic<br/>order_created.fifo}}
-    entry[(Entry_Queue: SQS FIFO<br/>inventory_order_created.fifo)]
-    worker[loafer-awsx consumer]
-    ebs{{EventBridge Scheduler}}
-    dlq[(DLQ: SQS FIFO<br/>inventory_order_created_dlq.fifo)]
+sequenceDiagram
+    accTitle: Scheduled Retry message lifecycle
+    accDescr: A producer publishes to an SNS FIFO topic that delivers to the Entry_Queue. The consumer receives the message and runs the handler. On success it deletes the message. On a failure within MaxRetryCount it creates a one-time EventBridge schedule, then deletes the original; the schedule later re-publishes the message to the Entry_Queue. Beyond MaxRetryCount it sends the message to the DLQ, then deletes the original. If the schedule or the DLQ send fails, the original stays in the queue and is redelivered after its visibility timeout.
 
-    prod -->|1. publish event| sns
-    sns -->|2. deliver, raw delivery| entry
-    entry -->|3. poll batch| worker
+    participant prod as Producer service<br/>(e.g. Checkout)
+    participant sns as SNS FIFO topic<br/>order_created.fifo
+    participant entry as Entry_Queue (SQS FIFO)<br/>inventory_order_created.fifo
+    participant worker as loafer-awsx consumer
+    participant ebs as EventBridge Scheduler
+    participant dlq as DLQ (SQS FIFO)<br/>inventory_order_created_dlq.fifo
 
-    worker -->|4a. error or backoff,<br/>retry_count + 1 &le; MaxRetryCount:<br/>create one-time schedule| ebs
-    worker -->|4b. error or backoff,<br/>retry_count + 1 &gt; MaxRetryCount:<br/>publish to the DLQ| dlq
-    worker -->|5. delete original on success,<br/>or after 4a / 4b succeeds:<br/>frees the MessageGroupId| entry
-    ebs -.->|6. fire time reached:<br/>re-publish with retry_count + 1| entry
+    prod->>sns: 1. Publish event
+    sns--)entry: 2. Deliver (raw message delivery)
+    worker->>entry: 3. ReceiveMessage (batch)
+    worker->>worker: Run middleware chain and handler
+
+    alt Handler succeeds
+        worker->>entry: 5. DeleteMessage
+    else Error or backoff, next = retry_count + 1 ≤ MaxRetryCount
+        worker->>ebs: 4a. CreateSchedule (one-time, fires after backoff)
+        alt Schedule created
+            worker->>entry: 5. DeleteMessage (frees the MessageGroupId)
+            ebs--)entry: 6. At fire time: re-publish with retry_count = next
+            Note over worker,entry: The cycle repeats from step 3
+        else CreateSchedule fails
+            Note over worker,entry: Original kept, redelivered after its visibility timeout
+        end
+    else Error or backoff, next > MaxRetryCount
+        worker->>dlq: 4b. SendMessage (retry_count = next)
+        alt Sent to the DLQ
+            worker->>entry: 5. DeleteMessage
+        else SendMessage fails
+            Note over worker,entry: Original kept, redelivered after its visibility timeout
+        end
+    end
 ```
 
 **Why this architecture.** A FIFO queue guarantees ordering within a
